@@ -78,7 +78,7 @@ final class MemoryVault: ObservableObject {
         return support.appendingPathComponent("MemoryVault.json")
     }
 
-    private static let stopWords: Set<String> = [
+    nonisolated private static let stopWords: Set<String> = [
         "the", "and", "for", "that", "this", "with", "from", "have", "your", "what",
         "when", "where", "which", "will", "would", "could", "should", "about", "into",
         "please", "make", "give", "need", "want", "using", "used", "also", "just", "like",
