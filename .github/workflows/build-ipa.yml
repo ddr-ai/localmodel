@@ -1,0 +1,169 @@
+name: Build Unsigned iOS IPA (ESign & Feather)
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    name: Build iOS 27 IPA for iPhone 14 Pro Max
+    runs-on: xcode-27
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Xcode & iOS 27 SDK environment
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Cache Swift Package Manager artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            DerivedData/SourcePackages
+          key: ${{ runner.os }}-spm-llama-3.2-${{ hashFiles('project.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-llama-3.2-
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Resolve Swift Package dependencies
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project LocalModel.xcodeproj \
+            -scheme LocalModel \
+            -clonedSourcePackagesDirPath DerivedData/SourcePackages
+
+      - name: Build Release iOS arm64 App (Unsigned)
+        run: |
+          xcodebuild clean build \
+            -project LocalModel.xcodeproj \
+            -scheme LocalModel \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath DerivedData \
+            -clonedSourcePackagesDirPath DerivedData/SourcePackages \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package & Verify Unsigned IPAs for ESign and Feather
+        run: |
+          set -euo pipefail
+
+          APP_PATH="DerivedData/Build/Products/Release-iphoneos/LocalModel.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: Built LocalModel.app not found at $APP_PATH"
+            exit 1
+          fi
+
+          # Ensure dynamic llama.framework (ios-arm64 Metal slice) is embedded inside Frameworks/
+          mkdir -p "$APP_PATH/Frameworks"
+          if [ ! -f "$APP_PATH/Frameworks/llama.framework/llama" ]; then
+            echo "Embedding ios-arm64 llama.framework into LocalModel.app/Frameworks..."
+            LLAMA_FW=$(find DerivedData -path "*/ios-arm64/llama.framework" -type d | head -n 1)
+            if [ -z "$LLAMA_FW" ]; then
+              echo "Error: Could not locate ios-arm64/llama.framework in DerivedData"
+              exit 1
+            fi
+            ditto "$LLAMA_FW" "$APP_PATH/Frameworks/llama.framework"
+          fi
+
+          # Strip unnecessary headers/modules from embedded framework to keep IPA compact
+          rm -rf "$APP_PATH/Frameworks/llama.framework/Headers" \
+                 "$APP_PATH/Frameworks/llama.framework/Modules" \
+                 "$APP_PATH/Frameworks/llama.framework/_CodeSignature"
+
+          echo "Verifying arm64 slices & dynamic library linkage:"
+          lipo -info "$APP_PATH/LocalModel"
+          lipo -info "$APP_PATH/Frameworks/llama.framework/llama"
+          otool -L "$APP_PATH/LocalModel"
+
+          mkdir -p dist
+
+          # 1) Universal Sideload IPA (compatible with ALL certs in ESign & Feather)
+          rm -rf build_universal
+          mkdir -p build_universal/Payload
+          ditto "$APP_PATH" build_universal/Payload/LocalModel.app
+          codesign --force --sign - --timestamp=none build_universal/Payload/LocalModel.app/Frameworks/llama.framework
+          codesign --force --sign - --timestamp=none \
+            --entitlements LocalModel/Resources/LocalModel-Compat.entitlements \
+            build_universal/Payload/LocalModel.app
+          (cd build_universal && ditto -c -k --sequesterRsrc --keepParent Payload ../dist/LocalModel-Unsigned.ipa)
+
+          # 2) Extended RAM IPA (includes increased-memory-limit entitlement for 6 GB RAM iPhone 14 Pro Max certs)
+          rm -rf build_extram
+          mkdir -p build_extram/Payload
+          ditto "$APP_PATH" build_extram/Payload/LocalModel.app
+          codesign --force --sign - --timestamp=none build_extram/Payload/LocalModel.app/Frameworks/llama.framework
+          codesign --force --sign - --timestamp=none \
+            --entitlements LocalModel/Resources/LocalModel.entitlements \
+            build_extram/Payload/LocalModel.app
+          (cd build_extram && ditto -c -k --sequesterRsrc --keepParent Payload ../dist/LocalModel-ExtendedRAM-Unsigned.ipa)
+
+          ls -lh dist/*.ipa
+          shasum -a 256 dist/*.ipa | tee dist/SHA256SUMS.txt
+
+          {
+            echo "## LocalModel iOS 27 Unsigned IPA Build Summary"
+            echo ""
+            echo "| IPA File | Best For | Size |"
+            echo "| --- | --- | --- |"
+            echo "| \`LocalModel-Unsigned.ipa\` | Universal ESign / Feather sideloading (works with any certificate) | $(du -h dist/LocalModel-Unsigned.ipa | awk '{print $1}') |"
+            echo "| \`LocalModel-ExtendedRAM-Unsigned.ipa\` | Certificates supporting \`increased-memory-limit\` (~4.7 GB usable RAM on iPhone 14 Pro Max) | $(du -h dist/LocalModel-ExtendedRAM-Unsigned.ipa | awk '{print $1}') |"
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo "\`\`\`"
+            cat dist/SHA256SUMS.txt
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Unsigned IPA Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalModel-iOS-Unsigned-IPA
+          path: |
+            dist/LocalModel-Unsigned.ipa
+            dist/LocalModel-ExtendedRAM-Unsigned.ipa
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish GitHub Release with Direct Sideload IPAs
+        if: github.event_name != 'pull_request' && github.ref_name == 'main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          gh release create "$TAG" \
+            dist/LocalModel-Unsigned.ipa \
+            dist/LocalModel-ExtendedRAM-Unsigned.ipa \
+            dist/SHA256SUMS.txt \
+            --title "LocalModel AI $TAG (iOS 27 • iPhone 14 Pro Max Unsigned IPA)" \
+            --notes "### Sideloading with ESign or Feather (iPhone 14 Pro Max • iOS 27.0.1)
+          - **\`LocalModel-Unsigned.ipa\`** *(Recommended default)*: Works with **any** Apple signing certificate and provisioning profile in **ESign** or **Feather**.
+          - **\`LocalModel-ExtendedRAM-Unsigned.ipa\`**: Pre-configured with \`com.apple.developer.kernel.increased-memory-limit\` for paid/enterprise certificates that include Extended Memory capability (unlocks up to ~4.7 GB RAM on iPhone 14 Pro Max for 4B–7B models)."
